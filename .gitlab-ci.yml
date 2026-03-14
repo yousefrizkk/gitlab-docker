@@ -1,0 +1,95 @@
+stages:
+  - build
+  - test
+  - security
+  - notify
+  - docker
+
+variables:
+  PROJECT_NAME: vprofile
+  JAVA_OPTS: ${JAVA_OPTIONS}
+  MASK: $MY_SECRET
+
+# build stage
+build-job:
+  stage: build
+  image: maven:3.9.9-eclipse-temurin-17
+  rules:
+    # trigger on push to main
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    # triggers on merge request events
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    # trigger on manual pipeline runs from the web interface
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    # otherwise, do not run the job
+    - when: never
+  script:
+    - echo "Building the project ${PROJECT_NAME}-test..."
+    - mvn install
+  after_script:
+    - ls -la
+  artifacts:
+    paths:
+      - target/*.war
+    when: always
+
+# test stage
+test-job:
+  stage: test
+  image: maven:3.9.9-eclipse-temurin-17
+  needs: ["build-job"]
+  rules:
+    # trigger on push to main
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    # triggers on merge request events
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    # trigger on manual pipeline runs from the web interface
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    # otherwise, do not run the job
+    - when: never
+  script:
+    - echo "Running tests in ${PROJECT_NAME}-test..."
+    - mvn test
+    - mvn checkstyle:checkstyle
+
+# security scan stage
+security-scan:
+  stage: security
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  needs: ["build-job"]
+  script:
+    - echo "Running security scan with Trivy..."
+    - trivy fs --format json --exit-code 0 --vuln-type os,library --output trivy-report.json .
+  after_script:
+    - ls -la
+  artifacts:
+    paths:
+      - trivy-report.json
+    when: always
+
+# docker build and publish stage
+docker-build-pulish:
+  stage: docker
+  image: docker:latest
+  services:
+    - docker:dind
+  needs: ["security-scan"]
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+    IMAGE_TAG: $CI_COMMIT_SHA
+  script:
+    - echo "Building Docker image for ${PROJECT_NAME}-test..."
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin $CI_REGISTRY
+    - echo "Building Docker image with custom dockerfile..."
+    - docker build -f Docker-files/app/multistage/Dockerfile -t $CI_REGISTRY_IMAGE:$IMAGE_TAG .
+    - echo "Pushing Docker image to registry..."
+    - docker push $CI_REGISTRY_IMAGE:$IMAGE_TAG
+
+# Notify On Failure Job
+notify-on-failure:
+  stage: notify
+  script:
+    - echo "Pipeline failed. Sending notification..."
+  when: on_failure
